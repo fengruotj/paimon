@@ -26,12 +26,13 @@ files.
 """
 
 import re
-from typing import Any, Iterator, List, Optional, TYPE_CHECKING
+from datetime import datetime
+from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
 
-from pypaimon.common.predicate import Like, Predicate
+from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
     AtomicType, DataField, PyarrowFieldParser)
@@ -49,6 +50,7 @@ _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like")
 # compute kernel for nested columns such as ``$files.write_cols`` or
 # ``$table_indexes.dv_ranges``; only null checks work there.
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
+_TIMESTAMP_NANOS_PER_UNIT = {"s": 1000000000, "ms": 1000000, "us": 1000, "ns": 1}
 
 
 class SystemTableRead:
@@ -126,6 +128,58 @@ class SystemTableRead:
             predicate_fields = predicate_field_names(predicate)
             filter_fields = [f for f in self.system_table.row_type().fields if f.name in predicate_fields]
             row_predicate = rewrite_predicate_indices(predicate, filter_fields)
+            timestamp_fields = {
+                f.name: PyarrowFieldParser.from_paimon_type(f.type) for f in filter_fields
+            }
+            timestamp_fields = {name: field_type for name, field_type in timestamp_fields.items()
+                                if pyarrow.types.is_timestamp(field_type)}
+            # to_pylist() returns Python row values. Convert Arrow literals on the
+            # rebound leaves without modifying the caller's shared literal lists.
+            leaves = []
+            pending = [row_predicate]
+            while pending:
+                current = pending.pop()
+                if current.method in ("and", "or"):
+                    pending.extend(current.literals)
+                    continue
+                leaves.append(current)
+                field_type = timestamp_fields.get(current.field)
+                if field_type is None:
+                    continue
+                for value in current.literals or []:
+                    if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
+                        continue
+                    if isinstance(value, pyarrow.TimestampScalar):
+                        compatible = (value.type.tz is None) == (field_type.tz is None)
+                    else:
+                        compatible = (isinstance(value, datetime) and value is not pandas.NaT
+                                      and (value.utcoffset() is None) == (field_type.tz is None))
+                    if not compatible:
+                        # Keep other literal types and timezone mismatches on the existing path.
+                        del timestamp_fields[current.field]
+                        break
+            for current in leaves:
+                if current.field in timestamp_fields and current.literals:
+                    # Preserve valid timestamp values that as_py() maps to pandas NaT.
+                    # Scale Python integers instead of casting whole columns to int64 ns.
+                    literals = []
+                    for value in current.literals:
+                        if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
+                            literals.append(None)
+                        elif isinstance(value, (pyarrow.TimestampScalar, pandas.Timestamp)):
+                            if isinstance(value, pandas.Timestamp):
+                                value = pyarrow.scalar(value.asm8)
+                            literals.append(value.value * _TIMESTAMP_NANOS_PER_UNIT[value.type.unit])
+                        else:
+                            literals.append(int(_timestamp_literal_in_field_units(value, "ns")))
+                    current.literals = literals
+                elif current.literals and any(isinstance(v, pyarrow.Scalar) for v in current.literals):
+                    # Keep incompatible timestamps on the existing comparison path;
+                    # eager as_py() can fail even when an OR branch is never evaluated.
+                    current.literals = [
+                        v.as_py() if isinstance(v, pyarrow.Scalar) and (
+                            not isinstance(v, pyarrow.TimestampScalar) or not v.is_valid) else v
+                        for v in current.literals]
         elif predicate is not None:
             arrow_predicate = predicate.to_arrow()
 
@@ -141,7 +195,7 @@ class SystemTableRead:
             # Filter on the full schema before projection so a predicate may
             # reference columns that are not part of the projection.
             if row_predicate is not None:
-                arrow_table = self._filter_rows(arrow_table, row_predicate, filter_fields)
+                arrow_table = self._filter_rows(arrow_table, row_predicate, filter_fields, timestamp_fields)
             elif arrow_predicate is not None:
                 arrow_table = arrow_table.filter(arrow_predicate)
             if projected_names:
@@ -154,11 +208,20 @@ class SystemTableRead:
         return combined.cast(PyarrowFieldParser.from_paimon_schema(self.read_type))
 
     def _filter_rows(
-        self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField]
+        self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField],
+        timestamp_fields: Dict[str, pyarrow.DataType],
     ) -> pyarrow.Table:
         # String to_arrow() conversions may silently fall back to True or None.
         # Evaluate the whole tree locally, including AND / OR.
-        columns = [arrow_table.column(f.name).to_pylist() for f in fields]
+        columns = []
+        for field in fields:
+            column = arrow_table.column(field.name)
+            if field.name in timestamp_fields:
+                scale = _TIMESTAMP_NANOS_PER_UNIT[column.type.unit]
+                columns.append([None if value is None else value * scale
+                                for value in column.cast(pyarrow.int64()).to_pylist()])
+            else:
+                columns.append(column.to_pylist())
         mask = pyarrow.array([
             self._test_row(predicate, GenericRow(list(values), fields))
             for values in zip(*columns)
