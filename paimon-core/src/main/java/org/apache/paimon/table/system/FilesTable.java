@@ -34,10 +34,27 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.Between;
+import org.apache.paimon.predicate.Contains;
+import org.apache.paimon.predicate.EndsWith;
+import org.apache.paimon.predicate.Equal;
+import org.apache.paimon.predicate.GreaterOrEqual;
+import org.apache.paimon.predicate.GreaterThan;
+import org.apache.paimon.predicate.In;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
+import org.apache.paimon.predicate.LessOrEqual;
+import org.apache.paimon.predicate.LessThan;
+import org.apache.paimon.predicate.Like;
+import org.apache.paimon.predicate.NotContains;
+import org.apache.paimon.predicate.NotEndsWith;
+import org.apache.paimon.predicate.NotEqual;
+import org.apache.paimon.predicate.NotLike;
+import org.apache.paimon.predicate.NotStartsWith;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
@@ -170,7 +187,7 @@ public class FilesTable implements ReadonlyTable {
 
     private static class FilesScan extends ReadOnceTableScan {
 
-        @Nullable private LeafPredicate partitionPredicate;
+        private List<LeafPredicate> partitionPredicates = Collections.emptyList();
         @Nullable private LeafPredicate bucketPredicate;
         @Nullable private LeafPredicate levelPredicate;
 
@@ -188,7 +205,7 @@ public class FilesTable implements ReadonlyTable {
 
             Map<String, LeafPredicate> leafPredicates =
                     pushdown.visit(LeafPredicateExtractor.INSTANCE);
-            this.partitionPredicate = leafPredicates.get("partition");
+            this.partitionPredicates = extractPartitionPredicates(pushdown);
             this.bucketPredicate = leafPredicates.get("bucket");
             this.levelPredicate = leafPredicates.get("level");
             return this;
@@ -197,11 +214,9 @@ public class FilesTable implements ReadonlyTable {
         @Override
         public Plan innerPlan() {
             SnapshotReader snapshotReader = fileStoreTable.newSnapshotReader();
-            List<String> partitionKeys = fileStoreTable.partitionKeys();
-            RowType partitionType = fileStoreTable.schema().logicalPartitionType();
             boolean hasResults =
                     PartitionPredicateHelper.applyPartitionFilter(
-                            snapshotReader, partitionPredicate, partitionKeys, partitionType);
+                            snapshotReader, partitionPredicates, fileStoreTable);
             if (!hasResults) {
                 return Collections::emptyList;
             }
@@ -340,10 +355,16 @@ public class FilesTable implements ReadonlyTable {
         }
     }
 
+    static List<LeafPredicate> extractPartitionPredicates(Predicate predicate) {
+        return PredicateBuilder.splitAnd(predicate).stream()
+                .filter(FilesTable::isPartitionPredicate)
+                .map(LeafPredicate.class::cast)
+                .collect(Collectors.toList());
+    }
+
     /**
-     * The scan pushes down only one leaf per field. Keep other bucket and level predicates for row
-     * filtering. Plain partition predicates use the partition types in the scan and must not be
-     * evaluated against the formatted partition string.
+     * The scan pushes down only one bucket and one level predicate. It evaluates all supported
+     * partition comparisons on the partition itself, using its formatted value when needed.
      */
     static List<Predicate> scanResidualPredicates(Predicate predicate) {
         Map<String, LeafPredicate> leafPredicates =
@@ -356,11 +377,30 @@ public class FilesTable implements ReadonlyTable {
     }
 
     private static boolean isPartitionPredicate(Predicate predicate) {
-        return predicate instanceof LeafPredicate
-                && ((LeafPredicate) predicate)
-                        .fieldRefOptional()
-                        .filter(ref -> "partition".equals(ref.name()))
-                        .isPresent();
+        if (!(predicate instanceof LeafPredicate)) {
+            return false;
+        }
+        LeafPredicate leaf = (LeafPredicate) predicate;
+        if (!leaf.fieldRefOptional().filter(ref -> "partition".equals(ref.name())).isPresent()) {
+            return false;
+        }
+        LeafFunction function = leaf.function();
+        return function instanceof Equal
+                || function instanceof NotEqual
+                || function instanceof LessThan
+                || function instanceof LessOrEqual
+                || function instanceof GreaterThan
+                || function instanceof GreaterOrEqual
+                || function instanceof In
+                || function instanceof Like
+                || function instanceof NotLike
+                || function instanceof StartsWith
+                || function instanceof NotStartsWith
+                || function instanceof EndsWith
+                || function instanceof NotEndsWith
+                || function instanceof Contains
+                || function instanceof NotContains
+                || function instanceof Between;
     }
 
     private static class FilesRead implements InnerTableRead {

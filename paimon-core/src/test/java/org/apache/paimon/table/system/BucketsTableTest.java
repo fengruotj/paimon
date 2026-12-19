@@ -151,12 +151,78 @@ public class BucketsTableTest extends TableTestBase {
         Table rangeBucketsTable =
                 catalog.getTable(identifier("RangeTable" + SYSTEM_TABLE_SPLITTER + BUCKETS));
 
-        // The scan compares partition values as integers, so 10 > 9 although '{10}' < '{9}'.
-        Predicate filter =
-                new PredicateBuilder(BucketsTable.TABLE_TYPE)
-                        .greaterThan(0, BinaryString.fromString("{9}"));
-        assertThat(readWithFilter(rangeBucketsTable, filter, new int[] {0}))
-                .containsExactly(GenericRow.of(BinaryString.fromString("{10}")));
+        // The partition column is a string, so "{10}" sorts before "{9}".
+        PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
+        Predicate aboveNine = builder.greaterThan(0, BinaryString.fromString("{9}"));
+        assertThat(readWithFilter(rangeBucketsTable, aboveNine, new int[] {0})).isEmpty();
+
+        Predicate lower = builder.greaterThan(0, BinaryString.fromString("{0}"));
+        Predicate upper = builder.lessThan(0, BinaryString.fromString("{9}"));
+        for (Predicate filter :
+                Arrays.asList(
+                        upper,
+                        PredicateBuilder.and(lower, upper),
+                        PredicateBuilder.and(upper, lower),
+                        PredicateBuilder.and(
+                                builder.greaterOrEqual(0, BinaryString.fromString("{10}")),
+                                builder.lessOrEqual(0, BinaryString.fromString("{2}"))))) {
+            assertThat(readWithFilter(rangeBucketsTable, filter, new int[] {0}))
+                    .containsExactly(GenericRow.of(BinaryString.fromString("{10}")));
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableFilter() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .build();
+        catalog.createTable(identifier("Unpartitioned"), schema, false);
+        FileStoreTable table = getTable(identifier("Unpartitioned"));
+        write(table, GenericRow.of(1));
+
+        Table buckets = new BucketsTable(table);
+        PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
+        int[] projection = {builder.indexOf("record_count")};
+        BinaryString partition = BinaryString.fromString("{}");
+        assertThat(readWithFilter(buckets, builder.greaterOrEqual(0, partition), projection))
+                .containsExactly(GenericRow.of(1L));
+        assertThat(readWithFilter(buckets, builder.greaterThan(0, partition), projection))
+                .isEmpty();
+    }
+
+    @Test
+    public void testPartitionWithDelimiter() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .primaryKey("pk", "pt")
+                        .option("bucket", "1")
+                        .build();
+        catalog.createTable(identifier("StringPartition"), schema, false);
+        FileStoreTable table = getTable(identifier("StringPartition"));
+        write(
+                table,
+                GenericRow.of(1, BinaryString.fromString("a, b")),
+                GenericRow.of(2, BinaryString.fromString("c")),
+                GenericRow.of(3, BinaryString.fromString("a, ")));
+
+        Table buckets = new BucketsTable(table);
+        PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
+        BinaryString partition = BinaryString.fromString("{a, b}");
+        assertThat(readWithFilter(buckets, builder.between(0, partition, partition), new int[] {0}))
+                .containsExactly(GenericRow.of(partition));
+        assertThat(readWithFilter(buckets, builder.equal(0, "{a, }"), new int[] {0}))
+                .containsExactly(GenericRow.of(BinaryString.fromString("{a, }")));
+
+        List<Object> candidates = new ArrayList<>(Collections.nCopies(20, partition));
+        candidates.add(BinaryString.fromString("{missing}"));
+        assertThat(readWithFilter(buckets, builder.in(0, candidates), new int[] {0}))
+                .containsExactly(GenericRow.of(partition));
     }
 
     @Test
@@ -171,6 +237,28 @@ public class BucketsTableTest extends TableTestBase {
 
         filter = builder.equal(1, 1);
         assertThat(readWithFilter(bucketsTable, filter, new int[] {0, 1, 2, 4})).isEmpty();
+    }
+
+    @Test
+    public void testPartitionFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
+        Predicate first = builder.equal(0, BinaryString.fromString("{1}"));
+        Predicate second = builder.equal(0, BinaryString.fromString("{2}"));
+        int[] projection = {builder.indexOf("record_count")};
+        assertThat(readWithFilter(bucketsTable, PredicateBuilder.and(first, second), projection))
+                .isEmpty();
+        assertThat(readWithFilter(bucketsTable, PredicateBuilder.and(second, first), projection))
+                .isEmpty();
+
+        Predicate lower = builder.greaterThan(0, BinaryString.fromString("{1}"));
+        Predicate different = builder.notEqual(0, BinaryString.fromString("{02}"));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.and(different, lower),
+                        PredicateBuilder.and(lower, different))) {
+            assertThat(readWithFilter(bucketsTable, filter, projection))
+                    .containsExactly(GenericRow.of(2L));
+        }
     }
 
     @Test
